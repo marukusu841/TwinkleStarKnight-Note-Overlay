@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>TwinkleStarKnightNoteOverlay</AssemblyName>
+    <RootNamespace>TskBattle.TurnOverlay</RootNamespace>
+    <AssemblyTitle>TwinkleStarKnight Note Overlay</AssemblyTitle>
+    <Product>TwinkleStarKnight Note Overlay</Product>
+    <Description>Zero-hook, read-only battle timeline note CT overlay for Twinkle Star Knights</Description>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="app.ico" LogicalName="TskBattle.TurnOverlay.app.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\live-state\TskBattle.LiveState.csproj" />
+    <ProjectReference Include="..\live-reader\TskBattle.LiveReader.csproj" />
+  </ItemGroup>
+</Project>
