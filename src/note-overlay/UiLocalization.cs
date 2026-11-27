@@ -305,13 +305,9 @@ public static class UiLocalization
                 snapshot.Wave,
                 snapshot.TurnCount),
             LiveConnectionState.InBattle => strings.StatusWaitingForBattle,
-            LiveConnectionState.MetadataMismatch => string.IsNullOrWhiteSpace(status.Message)
-                ? strings.StatusMetadataMismatch
-                : $"{strings.StatusMetadataMismatch}: {status.Message}",
-            LiveConnectionState.Error => string.IsNullOrWhiteSpace(status.Message)
-                ? strings.StatusErrorPrefix
-                : $"{strings.StatusErrorPrefix}: {status.Message}",
-            _ => status.Message
+            LiveConnectionState.MetadataMismatch => strings.StatusMetadataMismatch,
+            LiveConnectionState.Error => strings.StatusErrorPrefix,
+            _ => strings.StatusWaitingForGame
         };
 
     public static string FormatTrayTooltip(UiStrings strings, LiveReaderStatus status, LiveBattleSnapshot? snapshot)

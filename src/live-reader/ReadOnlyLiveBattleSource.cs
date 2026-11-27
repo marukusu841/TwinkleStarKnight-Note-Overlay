@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -32,15 +33,20 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
     private Il2CppRuntimeAbi? abi;
     private MetadataDiskIndex? diskMetadata;
     private long runtimeMetadataBase;
+    private Dictionary<string, long>? cachedClassPointers;
+    private DateTimeOffset nextFullClassScanUtc = DateTimeOffset.MinValue;
     private BattleFieldLayout? layout;
     private long activeBattleMainPtr;
+    private long lastFinishedBattleMainPtr;
+    private long lastSeenBattleSingletonPtr;
+    private int singletonScanAttempts;
     private DateTimeOffset nextDiscoveryAttemptUtc = DateTimeOffset.MinValue;
     private DateTimeOffset nextBattleScanUtc = DateTimeOffset.MinValue;
     private DateTimeOffset nextWindowCheckUtc = DateTimeOffset.MinValue;
     private nint cachedWindowHandle;
     private bool disposed;
 
-    public LiveReaderStatus Status { get; private set; } = new(LiveConnectionState.WaitingForGame, "게임 실행 대기 중");
+    public LiveReaderStatus Status { get; private set; } = new(LiveConnectionState.WaitingForGame, "Waiting for game (twinkle_starknights / X)");
     public LiveBattleSnapshot? LatestSnapshot { get; private set; }
     public BattleFieldLayout? ResolvedLayout => layout;
     public Il2CppRuntimeAbi? RuntimeAbi => abi;
@@ -99,7 +105,7 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
             {
                 UpdateStatus(new LiveReaderStatus(
                     LiveConnectionState.InBattle,
-                    $"전투 중 · Wave {snapshot.Wave} · Turn {snapshot.TurnCount}",
+                    $"In battle · Wave {snapshot.Wave} · Turn {snapshot.TurnCount}",
                     memory!.ProcessId,
                     cachedWindowHandle,
                     FormatDiagnosticSummary()));
@@ -107,12 +113,13 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
                 return snapshot;
             }
 
-            // Battle ended, scene unloaded, or object recycled: drop cached pointer and wait for next battle.
+            // Battle ended, scene unloaded, or object recycled: keep pointer for zero-scan Rematch detection.
+            lastFinishedBattleMainPtr = activeBattleMainPtr;
             activeBattleMainPtr = 0;
             PublishSnapshot(null);
             UpdateStatus(new LiveReaderStatus(
                 LiveConnectionState.WaitingForBattle,
-                "전투 진입 대기 중",
+                "Waiting for battle",
                 memory!.ProcessId,
                 cachedWindowHandle,
                 FormatDiagnosticSummary()));
@@ -120,16 +127,90 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
             return null;
         }
 
+        // Fast zero-scan check: if player clicked Rematch/ReStart on the Result screen, the previous TSKBattleMain may reactivate.
+        if (lastFinishedBattleMainPtr != 0)
+        {
+            if (IsValidActiveBattleMain(lastFinishedBattleMainPtr)
+                && TryReadBattleSnapshot(lastFinishedBattleMainPtr, out var rematchSnapshot)
+                && rematchSnapshot is not null && rematchSnapshot.IsBattleActive)
+            {
+                activeBattleMainPtr = lastFinishedBattleMainPtr;
+                lastFinishedBattleMainPtr = 0;
+                singletonScanAttempts = 0;
+                UpdateStatus(new LiveReaderStatus(
+                    LiveConnectionState.InBattle,
+                    $"In battle · Wave {rematchSnapshot.Wave} · Turn {rematchSnapshot.TurnCount}",
+                    memory!.ProcessId,
+                    cachedWindowHandle,
+                    FormatDiagnosticSummary()));
+                PublishSnapshot(rematchSnapshot);
+                return rematchSnapshot;
+            }
+        }
+
+        // Zero-scan battle scene gate via SingletonMonoBehaviour<TSKBattleCameraManager / TSKBattleSkillEffectManager>.instance.
+        // In lobby/menu/gacha/story, this reads only 24-48 bytes and skips all heap scanning (0% CPU).
+        bool hasSingletonGate = layout!.BattleCameraSingletonClassPtr != 0 || layout.BattleSkillEffectSingletonClassPtr != 0;
+        long gcHeapHintPtr = 0;
+        if (hasSingletonGate)
+        {
+            if (!Il2CppMetadataResolver.TryReadLiveBattleSingleton(memory!, layout, abi!, out gcHeapHintPtr))
+            {
+                lastFinishedBattleMainPtr = 0;
+                lastSeenBattleSingletonPtr = 0;
+                singletonScanAttempts = 0;
+                UpdateStatus(new LiveReaderStatus(
+                    LiveConnectionState.WaitingForBattle,
+                    "Waiting for battle",
+                    memory!.ProcessId,
+                    cachedWindowHandle,
+                    FormatDiagnosticSummary()));
+                return null;
+            }
+
+            if (gcHeapHintPtr != lastSeenBattleSingletonPtr)
+            {
+                // Fresh battle scene loaded! Trigger an immediate GC-proximity scan.
+                lastSeenBattleSingletonPtr = gcHeapHintPtr;
+                lastFinishedBattleMainPtr = 0;
+                singletonScanAttempts = 0;
+                nextBattleScanUtc = DateTimeOffset.MinValue;
+            }
+            else if (lastFinishedBattleMainPtr != 0)
+            {
+                // Still sitting on the post-battle Result screen of the same battle scene — no need to scan RAM.
+                UpdateStatus(new LiveReaderStatus(
+                    LiveConnectionState.WaitingForBattle,
+                    "Waiting for battle",
+                    memory!.ProcessId,
+                    cachedWindowHandle,
+                    FormatDiagnosticSummary()));
+                return null;
+            }
+        }
+
         if (now >= nextBattleScanUtc)
         {
-            nextBattleScanUtc = now + scanRetryInterval;
-            long found = FindActiveBattleMain();
+            TimeSpan retryDelay = hasSingletonGate
+                ? singletonScanAttempts switch
+                {
+                    < 6 => TimeSpan.FromMilliseconds(450),
+                    < 15 => TimeSpan.FromMilliseconds(1500),
+                    _ => TimeSpan.FromMilliseconds(4000)
+                }
+                : TimeSpan.FromMilliseconds(3500);
+            nextBattleScanUtc = now + retryDelay;
+            singletonScanAttempts++;
+
+            long found = FindActiveBattleMain(gcHeapHintPtr);
             if (found != 0 && TryReadBattleSnapshot(found, out var snapshot) && snapshot is not null && snapshot.IsBattleActive)
             {
                 activeBattleMainPtr = found;
+                lastFinishedBattleMainPtr = 0;
+                singletonScanAttempts = 0;
                 UpdateStatus(new LiveReaderStatus(
                     LiveConnectionState.InBattle,
-                    $"전투 중 · Wave {snapshot.Wave} · Turn {snapshot.TurnCount}",
+                    $"In battle · Wave {snapshot.Wave} · Turn {snapshot.TurnCount}",
                     memory!.ProcessId,
                     cachedWindowHandle,
                     FormatDiagnosticSummary()));
@@ -139,7 +220,7 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
 
             UpdateStatus(new LiveReaderStatus(
                 LiveConnectionState.WaitingForBattle,
-                "전투 진입 대기 중",
+                "Waiting for battle",
                 memory!.ProcessId,
                 cachedWindowHandle,
                 FormatDiagnosticSummary()));
@@ -216,7 +297,7 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
 
         if (chosen is null || gameDir is null)
         {
-            UpdateStatus(new LiveReaderStatus(LiveConnectionState.WaitingForGame, "게임 실행 대기 중 (twinkle_starknights / X)"));
+            UpdateStatus(new LiveReaderStatus(LiveConnectionState.WaitingForGame, "Waiting for game (twinkle_starknights / X)"));
             PublishSnapshot(null);
             return false;
         }
@@ -235,7 +316,7 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
             nextDiscoveryAttemptUtc = DateTimeOffset.MinValue;
             UpdateStatus(new LiveReaderStatus(
                 LiveConnectionState.ResolvingMetadata,
-                $"게임 연결됨 (PID {memory.ProcessId}) · 메타데이터 탐색 중",
+                $"Attached (PID {memory.ProcessId}) · Resolving metadata",
                 memory.ProcessId,
                 cachedWindowHandle,
                 attachedProcessName));
@@ -245,7 +326,7 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
         {
             chosen.Dispose();
             ResetConnection();
-            UpdateStatus(new LiveReaderStatus(LiveConnectionState.Error, "게임 연결 실패: " + ex.Message));
+            UpdateStatus(new LiveReaderStatus(LiveConnectionState.Error, "Attach failed: " + ex.Message));
             return false;
         }
     }
@@ -266,31 +347,65 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
                 {
                     UpdateStatus(new LiveReaderStatus(
                         LiveConnectionState.ResolvingMetadata,
-                        "런타임 메타데이터 로드 대기 중",
+                        "Waiting for runtime metadata",
                         memory.ProcessId,
-                        cachedWindowHandle));
+                        cachedWindowHandle,
+                        attachedProcessName));
                     return false;
                 }
             }
 
-            var classes = Il2CppMetadataResolver.DiscoverRuntimeClasses(memory, diskMetadata, runtimeMetadataBase, abi);
-            if (!Il2CppMetadataResolver.TryBindBattleLayout(classes, out var bound, out string? reason))
+            Dictionary<string, ResolvedClassLayout> classes;
+            bool hasAllCorePointers = cachedClassPointers is not null
+                && cachedClassPointers.ContainsKey("TSKBattleMain")
+                && cachedClassPointers.ContainsKey("TSKBattleNote")
+                && cachedClassPointers.ContainsKey("TSKBattleNoteView")
+                && cachedClassPointers.ContainsKey("TSKBattleTimeLine");
+
+            if (hasAllCorePointers)
             {
-                // Before the first battle starts, Unity may not have initialized TSKBattleMain/TSKBattleNote yet.
-                bool looksWaiting = reason is not null && reason.Contains("대기 중", StringComparison.Ordinal);
+                // Zero-scan refresh: Il2CppClass* addresses never move; just re-read their ~3 KB headers
+                // to check whether IL2CPP has lazily initialized `fields` when the first battle begins.
+                classes = Il2CppMetadataResolver.RefreshCachedClasses(memory, diskMetadata, runtimeMetadataBase, cachedClassPointers!, abi);
+            }
+            else if (DateTimeOffset.UtcNow >= nextFullClassScanUtc)
+            {
+                classes = Il2CppMetadataResolver.DiscoverRuntimeClasses(memory, diskMetadata, runtimeMetadataBase, abi);
+                if (classes.Count > 0)
+                {
+                    cachedClassPointers = classes.ToDictionary(kv => kv.Key, kv => kv.Value.ClassPointer, StringComparer.Ordinal);
+                }
+
+                nextFullClassScanUtc = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(4);
+            }
+            else
+            {
+                return false;
+            }
+
+            if (!Il2CppMetadataResolver.TryBindBattleLayout(classes, out var bound, out bool waitingForInit, out string? reason))
+            {
+                string diag = string.IsNullOrWhiteSpace(attachedProcessName)
+                    ? $"meta=0x{runtimeMetadataBase:X}, classes={classes.Count}"
+                    : $"{attachedProcessName} | meta=0x{runtimeMetadataBase:X}, classes={classes.Count}";
+                if (!string.IsNullOrWhiteSpace(reason))
+                {
+                    diag += " | " + reason;
+                }
+
                 UpdateStatus(new LiveReaderStatus(
-                    looksWaiting ? LiveConnectionState.WaitingForBattle : LiveConnectionState.MetadataMismatch,
-                    looksWaiting ? $"전투 진입 대기 중 ({reason})" : (reason ?? "메타데이터 구조 불일치"),
+                    waitingForInit ? LiveConnectionState.WaitingForBattle : LiveConnectionState.MetadataMismatch,
+                    reason ?? (waitingForInit ? "Waiting for battle" : "Metadata mismatch"),
                     memory.ProcessId,
                     cachedWindowHandle,
-                    $"meta=0x{runtimeMetadataBase:X}, classes={classes.Count}"));
+                    diag));
                 return false;
             }
 
             layout = bound;
             UpdateStatus(new LiveReaderStatus(
                 LiveConnectionState.WaitingForBattle,
-                "메타데이터 자동 해석 완료 · 전투 탐색 중",
+                "Metadata resolved · Waiting for battle",
                 memory.ProcessId,
                 cachedWindowHandle,
                 FormatDiagnosticSummary()));
@@ -301,14 +416,15 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
         {
             UpdateStatus(new LiveReaderStatus(
                 LiveConnectionState.Error,
-                "메타데이터 해석 오류: " + ex.Message,
+                "Metadata resolution error: " + ex.Message,
                 memory?.ProcessId,
-                cachedWindowHandle));
+                cachedWindowHandle,
+                attachedProcessName));
             return false;
         }
     }
 
-    private long FindActiveBattleMain()
+    private long FindActiveBattleMain(long gcHeapHintPtr)
     {
         if (memory is null || layout is null)
         {
@@ -317,34 +433,67 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
 
         long targetClass = layout.BattleMain.ClassPointer;
         var regions = memory.EnumerateReadableRegions(privateReadWriteOnly: true);
-        const int chunkBytes = 2 * 1024 * 1024;
-        byte[] buffer = new byte[chunkBytes];
 
-        foreach (var region in regions)
+        // Prioritize Boehm GC heap blocks: exact hint region first, then <= 16 MB blocks ordered by proximity to gcHeapHintPtr,
+        // leaving huge > 16 MB texture/WebView buffers for last.
+        regions.Sort((a, b) =>
         {
-            for (long cursor = region.BaseAddress; cursor < region.BaseAddress + region.Size; cursor += chunkBytes)
+            if (gcHeapHintPtr != 0)
             {
-                int toRead = (int)Math.Min(chunkBytes, region.BaseAddress + region.Size - cursor);
-                if (!memory.TryReadPartial(cursor, buffer.AsSpan(0, toRead), out int read) || read < 8)
-                {
-                    continue;
-                }
+                bool aHasHint = gcHeapHintPtr >= a.BaseAddress && gcHeapHintPtr < a.BaseAddress + a.Size;
+                bool bHasHint = gcHeapHintPtr >= b.BaseAddress && gcHeapHintPtr < b.BaseAddress + b.Size;
+                if (aHasHint != bHasHint) return aHasHint ? -1 : 1;
+            }
 
-                ReadOnlySpan<long> qwords = MemoryMarshal.Cast<byte, long>(buffer.AsSpan(0, read & ~7));
-                for (int i = 0; i < qwords.Length; i++)
+            bool aSmall = a.Size <= 16L * 1024 * 1024;
+            bool bSmall = b.Size <= 16L * 1024 * 1024;
+            if (aSmall != bSmall) return aSmall ? -1 : 1;
+
+            if (gcHeapHintPtr != 0)
+            {
+                long aDist = Math.Abs(a.BaseAddress - gcHeapHintPtr);
+                long bDist = Math.Abs(b.BaseAddress - gcHeapHintPtr);
+                int cmp = aDist.CompareTo(bDist);
+                if (cmp != 0) return cmp;
+            }
+
+            return a.Size.CompareTo(b.Size);
+        });
+
+        const int chunkBytes = 2 * 1024 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkBytes);
+        try
+        {
+            foreach (var region in regions)
+            {
+                for (long cursor = region.BaseAddress; cursor < region.BaseAddress + region.Size; cursor += chunkBytes)
                 {
-                    if (qwords[i] != targetClass)
+                    int toRead = (int)Math.Min(chunkBytes, region.BaseAddress + region.Size - cursor);
+                    if (!memory.TryReadPartial(cursor, buffer.AsSpan(0, toRead), out int read) || read < 8)
                     {
                         continue;
                     }
 
-                    long candidate = cursor + (long)i * 8;
-                    if (IsValidActiveBattleMain(candidate))
+                    ReadOnlySpan<long> qwords = MemoryMarshal.Cast<byte, long>(buffer.AsSpan(0, read & ~7));
+                    for (int i = 0; i < qwords.Length; i++)
                     {
-                        return candidate;
+                        if (qwords[i] != targetClass)
+                        {
+                            continue;
+                        }
+
+                        long candidate = cursor + (long)i * 8;
+                        if (IsValidActiveBattleMain(candidate))
+                        {
+                            return candidate;
+                        }
                     }
                 }
             }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         return 0;
@@ -796,8 +945,13 @@ public sealed class ReadOnlyLiveBattleSource : ILiveBattleSource
         abi = null;
         diskMetadata = null;
         runtimeMetadataBase = 0;
+        cachedClassPointers = null;
+        nextFullClassScanUtc = DateTimeOffset.MinValue;
         layout = null;
         activeBattleMainPtr = 0;
+        lastFinishedBattleMainPtr = 0;
+        lastSeenBattleSingletonPtr = 0;
+        singletonScanAttempts = 0;
         cachedWindowHandle = 0;
         PublishSnapshot(null);
     }

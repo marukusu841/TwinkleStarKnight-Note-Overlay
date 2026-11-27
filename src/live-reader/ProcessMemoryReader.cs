@@ -53,7 +53,7 @@ internal sealed class ProcessMemoryReader : IDisposable
     {
         if (!Environment.Is64BitProcess)
         {
-            throw new InvalidOperationException("64비트 프로세스 환경이 필요합니다.");
+            throw new InvalidOperationException("A 64-bit process environment is required.");
         }
 
         var handle = Native.OpenProcess(ProcessVmRead | ProcessQueryInformation, false, target.Id);
@@ -61,14 +61,14 @@ internal sealed class ProcessMemoryReader : IDisposable
         {
             int error = Marshal.GetLastWin32Error();
             handle.Dispose();
-            throw new Win32Exception(error, "게임 프로세스를 읽기 전용으로 열지 못했습니다.");
+            throw new Win32Exception(error, "Failed to open game process in read-only mode.");
         }
 
         try
         {
             if (!Native.IsWow64Process2(handle, out ushort machine, out ushort native) || machine != 0 || native != 0x8664)
             {
-                throw new InvalidOperationException("x64 Windows의 x64 게임 프로세스만 지원합니다.");
+                throw new InvalidOperationException("Only x64 game processes on x64 Windows are supported.");
             }
 
             return new ProcessMemoryReader(target, handle);

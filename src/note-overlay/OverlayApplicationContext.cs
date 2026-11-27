@@ -9,6 +9,9 @@ internal sealed class OverlayApplicationContext : ApplicationContext
 {
     private const int ActivePollIntervalMs = 25;
     private const int IdlePollIntervalMs = 250;
+    private const int WorkerActiveSleepMs = 25;
+    private const int WorkerWaitingBattleSleepMs = 300;
+    private const int WorkerWaitingGameSleepMs = 800;
     private const float TweenDurationSec = 0.20f;
 
     private readonly string settingsPath;
@@ -27,7 +30,13 @@ internal sealed class OverlayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem exitItem;
     private readonly System.Windows.Forms.Timer tickTimer;
     private readonly Stopwatch clock = Stopwatch.StartNew();
+    private readonly CancellationTokenSource workerCts = new();
+    private readonly Thread pollWorkerThread;
 
+    private volatile LiveReaderStatus latestStatus;
+    private volatile LiveBattleSnapshot? latestSnapshot;
+    private string lastStatusMenuText = string.Empty;
+    private string lastTrayTooltip = string.Empty;
     private UiStrings strings;
     private CalibrationForm? calibrationForm;
     private long lastTickMs;
@@ -42,6 +51,8 @@ internal sealed class OverlayApplicationContext : ApplicationContext
         settings = OverlaySettings.LoadFromPath(settingsPath);
         strings = UiLocalization.Get(settings.Language);
         source = new ReadOnlyLiveBattleSource(expectedGameDirectory);
+        latestStatus = source.Status;
+        latestSnapshot = source.LatestSnapshot;
         overlay = new LayeredOverlayWindow();
         layers = [new NoteCtBadgeLayer()];
 
@@ -97,10 +108,47 @@ internal sealed class OverlayApplicationContext : ApplicationContext
 
         ApplyLanguageToTray(UiLocalization.ParseLanguage(settings.Language));
 
-        source.StatusChanged += OnStatusChanged;
-        OnStatusChanged(source.Status);
+        // Run all process memory reads and metadata/battle scans on a low-priority background thread
+        // so the WinForms UI thread and tray menu never block or stutter.
+        pollWorkerThread = new Thread(PollWorkerLoop)
+        {
+            Name = "NoteOverlay.PollWorker",
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal
+        };
+        pollWorkerThread.Start();
 
         tickTimer.Start();
+    }
+
+    private void PollWorkerLoop()
+    {
+        var token = workerCts.Token;
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var snap = source.Poll();
+                latestSnapshot = snap;
+                latestStatus = source.Status;
+            }
+            catch
+            {
+                // Keep worker alive; ReadOnlyLiveBattleSource reports errors via Status.
+            }
+
+            int delayMs = latestStatus.State switch
+            {
+                LiveConnectionState.InBattle => WorkerActiveSleepMs,
+                LiveConnectionState.WaitingForBattle or LiveConnectionState.ResolvingMetadata => WorkerWaitingBattleSleepMs,
+                _ => WorkerWaitingGameSleepMs
+            };
+
+            if (token.WaitHandle.WaitOne(delayMs))
+            {
+                break;
+            }
+        }
     }
 
     public void SetLanguage(UiLanguage language)
@@ -127,20 +175,25 @@ internal sealed class OverlayApplicationContext : ApplicationContext
             item.Checked = lang == language;
         }
 
-        RefreshStatusText(source.Status, source.LatestSnapshot);
-    }
-
-    private void OnStatusChanged(LiveReaderStatus status)
-    {
-        RefreshStatusText(status, source.LatestSnapshot);
-        tickTimer.Interval = status.State == LiveConnectionState.InBattle ? ActivePollIntervalMs : IdlePollIntervalMs;
+        RefreshStatusText(latestStatus, latestSnapshot);
     }
 
     private void RefreshStatusText(LiveReaderStatus status, LiveBattleSnapshot? snapshot)
     {
         string formatted = UiLocalization.FormatStatusMessage(strings, status, snapshot);
-        statusItem.Text = $"{strings.MenuStatusPrefix}: {formatted}";
-        trayIcon.Text = UiLocalization.FormatTrayTooltip(strings, status, snapshot);
+        string menuText = $"{strings.MenuStatusPrefix}: {formatted}";
+        if (menuText != lastStatusMenuText)
+        {
+            lastStatusMenuText = menuText;
+            statusItem.Text = menuText;
+        }
+
+        string tooltip = UiLocalization.FormatTrayTooltip(strings, status, snapshot);
+        if (tooltip != lastTrayTooltip)
+        {
+            lastTrayTooltip = tooltip;
+            trayIcon.Text = tooltip;
+        }
     }
 
     private void OnTick()
@@ -154,13 +207,16 @@ internal sealed class OverlayApplicationContext : ApplicationContext
         float dt = Math.Clamp((nowMs - lastTickMs) / 1000f, 0.001f, 0.25f);
         lastTickMs = nowMs;
 
-        var snapshot = source.Poll();
-        var status = source.Status;
+        var status = latestStatus;
+        var snapshot = latestSnapshot;
 
-        if (status.State == LiveConnectionState.InBattle && snapshot is not null)
+        int desiredInterval = status.State == LiveConnectionState.InBattle ? ActivePollIntervalMs : IdlePollIntervalMs;
+        if (tickTimer.Interval != desiredInterval)
         {
-            RefreshStatusText(status, snapshot);
+            tickTimer.Interval = desiredInterval;
         }
+
+        RefreshStatusText(status, snapshot);
 
         if (!settings.OverlayEnabled || snapshot is null || !snapshot.IsBattleActive || status.WindowHandle == 0)
         {
@@ -243,7 +299,7 @@ internal sealed class OverlayApplicationContext : ApplicationContext
             settings,
             updated => updated.SaveToPath(settingsPath),
             SetLanguage,
-            () => (source.Status, source.LatestSnapshot),
+            () => (latestStatus, latestSnapshot),
             appIcon);
         calibrationForm.FormClosed += (_, _) => calibrationForm = null;
         calibrationForm.Show();
@@ -306,6 +362,12 @@ internal sealed class OverlayApplicationContext : ApplicationContext
         {
             tickTimer.Stop();
             tickTimer.Dispose();
+            workerCts.Cancel();
+            if (pollWorkerThread.IsAlive)
+            {
+                pollWorkerThread.Join(TimeSpan.FromMilliseconds(1500));
+            }
+            workerCts.Dispose();
             calibrationForm?.Close();
             calibrationForm?.Dispose();
             overlay.HideOverlay();

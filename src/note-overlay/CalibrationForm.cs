@@ -254,6 +254,11 @@ internal sealed class CalibrationForm : Form
         {
             sb.AppendLine(status.DiagnosticSummary);
         }
+        else if (status.State is LiveConnectionState.Error or LiveConnectionState.MetadataMismatch
+                 && !string.IsNullOrWhiteSpace(status.Message))
+        {
+            sb.AppendLine(status.Message);
+        }
 
         if (snapshot is not null)
         {

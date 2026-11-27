@@ -195,10 +195,10 @@ internal static class SelfChecks
         var abi = Il2CppMetadataResolver.ProbeRuntimeAbi(gameDir);
         Require(abi.VerifiedFromExports, "Failed to verify IL2CPP ABI from GameAssembly.dll exports");
         Require(abi.ClassNameOffset == 0x10 && abi.ClassNamespaceOffset == 0x18 && abi.ClassParentOffset == 0x58
-            && abi.ClassFieldsOffset == 0x80 && abi.ClassFieldCountOffset == 0x120
+            && abi.ClassFieldsOffset == 0x80 && abi.ClassStaticFieldsOffset == 0xB8 && abi.ClassFieldCountOffset == 0x120
             && abi.FieldInfoSize == 0x20 && abi.FieldNameOffset == 0x00 && abi.FieldOffsetOffset == 0x18,
             $"Unexpected ABI offsets: {abi}");
-        return $"Verified from PE exports: name=+0x{abi.ClassNameOffset:X}, fields=+0x{abi.ClassFieldsOffset:X}, count=+0x{abi.ClassFieldCountOffset:X}, stride=0x{abi.FieldInfoSize:X}";
+        return $"Verified from PE exports: name=+0x{abi.ClassNameOffset:X}, fields=+0x{abi.ClassFieldsOffset:X}, staticFields=+0x{abi.ClassStaticFieldsOffset:X}, count=+0x{abi.ClassFieldCountOffset:X}, stride=0x{abi.FieldInfoSize:X}";
     }
 
     private static string CheckDynamicBindingAcrossBuilds(string workDir)
@@ -220,12 +220,24 @@ internal static class SelfChecks
         foreach (var (build, dumpPath) in dumps)
         {
             var classes = ParseDumpClasses(dumpPath, Il2CppMetadataResolver.TargetClassNames);
-            bool ok = Il2CppMetadataResolver.TryBindBattleLayout(classes, out var bound, out string? reason);
-            Require(ok && bound is not null, $"{build}: failed to bind layout ({reason})");
+            bool ok = Il2CppMetadataResolver.TryBindBattleLayout(classes, out var bound, out bool waiting, out string? reason);
+            Require(ok && !waiting && bound is not null, $"{build}: failed to bind layout ({reason})");
             summaries.Add($"{build}(noteCount=0x{bound!.NoteCount:X}, stun=0x{bound.NoteStunWt:X})");
         }
 
-        return $"Bound {dumps.Length} historical builds dynamically: " + string.Join(", ", summaries);
+        // Verify uninitialized lobby state (fieldsPtr==0, only inherited UnityEngine.Object.m_CachedPtr present)
+        // is classified as waitingForClassInit rather than MetadataMismatch.
+        var uninitClasses = new Dictionary<string, ResolvedClassLayout>(StringComparer.Ordinal)
+        {
+            ["TSKBattleMain"] = new("TSKBattleMain", 0x100000, 0, 0, new Dictionary<string, int> { ["m_CachedPtr"] = 0x10 }),
+            ["TSKBattleNote"] = new("TSKBattleNote", 0x101000, 0, 0, new Dictionary<string, int> { ["m_CachedPtr"] = 0x10 }),
+            ["TSKBattleNoteView"] = new("TSKBattleNoteView", 0x102000, 0, 0, new Dictionary<string, int> { ["m_CachedPtr"] = 0x10 }),
+            ["TSKBattleTimeLine"] = new("TSKBattleTimeLine", 0x103000, 0, 0, new Dictionary<string, int> { ["m_CachedPtr"] = 0x10 })
+        };
+        bool boundUninit = Il2CppMetadataResolver.TryBindBattleLayout(uninitClasses, out _, out bool waitingUninit, out _);
+        Require(!boundUninit && waitingUninit, "Expected uninitialized battle classes with only inherited fields to report waitingForClassInit=true");
+
+        return $"Bound {dumps.Length} historical builds dynamically (+ uninit lobby class detection): " + string.Join(", ", summaries);
     }
 
     private static string CheckBadgeLayerRender()
@@ -282,6 +294,13 @@ internal static class SelfChecks
 
             string tooltip = UiLocalization.FormatTrayTooltip(s, sampleStatus, sampleSnap);
             Require(tooltip.Length is > 0 and <= 63, $"Tooltip length out of range ({tooltip.Length}) for {opt.Code}");
+
+            // Ensure MetadataMismatch & Error tray status labels stay short and never leak raw long diagnostics or other-language text.
+            var mismatchStatus = new LiveReaderStatus(LiveConnectionState.MetadataMismatch, new string('X', 300), 1234, 0x1000, "diag");
+            string mismatchLabel = UiLocalization.FormatStatusMessage(s, mismatchStatus, null);
+            Require(mismatchLabel == s.StatusMetadataMismatch && mismatchLabel.Length <= 48,
+                $"Tray mismatch label too long or leaked raw detail for {opt.Code}: '{mismatchLabel}'");
+
             form.ApplyLanguage(opt.Language);
             Require(form.Text == s.SettingsWindowTitle, $"Dialog title mismatch for {opt.Code}");
         }

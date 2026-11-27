@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,6 +15,7 @@ public sealed record Il2CppRuntimeAbi(
     int ClassParentOffset = 0x58,
     int ClassSelfOffset = 0x78,
     int ClassFieldsOffset = 0x80,
+    int ClassStaticFieldsOffset = 0xB8,
     int ClassFieldCountOffset = 0x120,
     int FieldInfoSize = 0x20,
     int FieldNameOffset = 0x00,
@@ -35,7 +37,8 @@ public sealed record ResolvedClassLayout(
     long ClassPointer,
     long FieldsPointer,
     int FieldCount,
-    IReadOnlyDictionary<string, int> Fields)
+    IReadOnlyDictionary<string, int> Fields,
+    long ParentClassPointer = 0)
 {
     public bool TryGetField(string name, out int offset) => Fields.TryGetValue(name, out offset);
 }
@@ -49,6 +52,8 @@ public sealed record BattleFieldLayout(
     ResolvedClassLayout? BattleUnit,
     ResolvedClassLayout? BattleSkillData,
     ResolvedClassLayout? BattleManager,
+    long BattleCameraSingletonClassPtr,
+    long BattleSkillEffectSingletonClassPtr,
     // Required offsets resolved dynamically by field name:
     int MainScene,
     int MainEndStatus,
@@ -128,7 +133,9 @@ public static class Il2CppMetadataResolver
         "TSKBattleTimeLine",
         "TSKBattleTeam",
         "TSKBattleUnit",
-        "TSKBattleSkillData"
+        "TSKBattleSkillData",
+        "TSKBattleCameraManager",
+        "TSKBattleSkillEffectManager"
     ];
 
     public static MetadataDiskIndex LoadDiskMetadataIndex(string gameDirectory, string? dataFolderName = null)
@@ -136,19 +143,19 @@ public static class Il2CppMetadataResolver
         string? metadataPath = ResolveMetadataPath(gameDirectory, dataFolderName);
         if (metadataPath is null || !File.Exists(metadataPath))
         {
-            throw new FileNotFoundException("global-metadata.dat를 찾을 수 없습니다.", Path.Combine(gameDirectory, dataFolderName ?? "twinkle_starknightsX_Data", "il2cpp_data", "Metadata", "global-metadata.dat"));
+            throw new FileNotFoundException("global-metadata.dat not found.", Path.Combine(gameDirectory, dataFolderName ?? "twinkle_starknightsX_Data", "il2cpp_data", "Metadata", "global-metadata.dat"));
         }
 
         byte[] bytes = File.ReadAllBytes(metadataPath);
         if (bytes.Length < 0x40)
         {
-            throw new InvalidDataException("global-metadata.dat 크기가 비정상입니다.");
+            throw new InvalidDataException("global-metadata.dat size is invalid.");
         }
 
         uint magic = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4));
         if (magic != MetadataMagic)
         {
-            throw new InvalidDataException($"global-metadata.dat 매직 헤더가 예상값과 다릅니다 (0x{magic:X8}).");
+            throw new InvalidDataException($"Unexpected global-metadata.dat magic header (0x{magic:X8}).");
         }
 
         int version = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4, 4));
@@ -156,7 +163,7 @@ public static class Il2CppMetadataResolver
         int stringSize = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(0x1C, 4));
         if (stringOffset <= 0 || stringSize <= 0 || stringOffset + stringSize > bytes.Length)
         {
-            throw new InvalidDataException($"global-metadata.dat 문자열 테이블 범위가 유효하지 않습니다 (v{version}).");
+            throw new InvalidDataException($"Invalid global-metadata.dat string table range (v{version}).");
         }
 
         ReadOnlySpan<byte> stringTable = bytes.AsSpan(stringOffset, stringSize);
@@ -173,7 +180,7 @@ public static class Il2CppMetadataResolver
 
         if (!offsets.ContainsKey("TSKBattleMain") || !offsets.ContainsKey("TSKBattleNote"))
         {
-            throw new InvalidDataException("global-metadata.dat에서 전투 클래스 이름을 찾지 못했습니다.");
+            throw new InvalidDataException("Required battle class names were not found in global-metadata.dat.");
         }
 
         byte[] headerFingerprint = bytes.AsSpan(0, 64).ToArray();
@@ -284,7 +291,8 @@ public static class Il2CppMetadataResolver
                 while (end < dll.Length && dll[end] != 0) end++;
                 string name = Encoding.ASCII.GetString(dll, nameOff, end - nameOff);
                 if (name is "il2cpp_class_get_name" or "il2cpp_class_get_namespace" or "il2cpp_class_get_parent"
-                    or "il2cpp_class_num_fields" or "il2cpp_field_get_name" or "il2cpp_field_get_offset"
+                    or "il2cpp_class_get_static_field_data" or "il2cpp_class_num_fields"
+                    or "il2cpp_field_get_name" or "il2cpp_field_get_offset"
                     or "il2cpp_class_get_fields")
                 {
                     int ord = BinaryPrimitives.ReadUInt16LittleEndian(dll.AsSpan(ordsOff + i * 2, 2));
@@ -297,6 +305,7 @@ public static class Il2CppMetadataResolver
             int className = TryMatchMovRaxFromRcxDisp(dll, exports, "il2cpp_class_get_name") ?? 0x10;
             int classNs = TryMatchMovRaxFromRcxDisp(dll, exports, "il2cpp_class_get_namespace") ?? 0x18;
             int classParent = TryMatchMovRaxFromRcxDisp(dll, exports, "il2cpp_class_get_parent") ?? 0x58;
+            int classStaticFields = TryMatchMovRaxFromRcxDisp(dll, exports, "il2cpp_class_get_static_field_data") ?? 0xB8;
             int classFieldCount = TryMatchMovzxEaxWordFromRcxDisp(dll, exports, "il2cpp_class_num_fields") ?? 0x120;
             int fieldName = TryMatchMovRaxFromRcxDisp(dll, exports, "il2cpp_field_get_name") ?? 0x00;
             int fieldOffset = TryMatchMovsxdRaxFromRcxDisp(dll, exports, "il2cpp_field_get_offset") ?? 0x18;
@@ -332,6 +341,7 @@ public static class Il2CppMetadataResolver
                 ClassParentOffset: classParent,
                 ClassSelfOffset: classFields - 8,
                 ClassFieldsOffset: classFields,
+                ClassStaticFieldsOffset: classStaticFields,
                 ClassFieldCountOffset: classFieldCount,
                 FieldInfoSize: fieldInfoSize,
                 FieldNameOffset: fieldName,
@@ -415,48 +425,153 @@ public static class Il2CppMetadataResolver
 
         var found = new Dictionary<string, ResolvedClassLayout>(StringComparer.Ordinal);
         var regions = memory.EnumerateReadableRegions(privateReadWriteOnly: true);
-        const int chunkBytes = 2 * 1024 * 1024;
-        byte[] buffer = new byte[chunkBytes];
-        long metaEnd = metadataBase + disk.MetadataLength;
-
-        foreach (var region in regions)
+        // IL2CPP class metadata pools live in small/medium allocations (<= 16 MB), not huge asset/WebView buffers.
+        regions.Sort((a, b) =>
         {
-            if (region.BaseAddress >= metadataBase && region.BaseAddress < metaEnd)
-            {
-                continue;
-            }
+            bool aSmall = a.Size <= 16L * 1024 * 1024;
+            bool bSmall = b.Size <= 16L * 1024 * 1024;
+            if (aSmall != bSmall) return aSmall ? -1 : 1;
+            return a.Size.CompareTo(b.Size);
+        });
 
-            for (long cursor = region.BaseAddress; cursor < region.BaseAddress + region.Size; cursor += chunkBytes)
+        const int chunkBytes = 2 * 1024 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkBytes);
+        long metaEnd = metadataBase + disk.MetadataLength;
+        try
+        {
+            foreach (var region in regions)
             {
-                int toRead = (int)Math.Min(chunkBytes, region.BaseAddress + region.Size - cursor);
-                if (!memory.TryReadPartial(cursor, buffer.AsSpan(0, toRead), out int read) || read < 8)
+                if (region.BaseAddress >= metadataBase && region.BaseAddress < metaEnd)
                 {
                     continue;
                 }
 
-                ReadOnlySpan<long> qwords = MemoryMarshal.Cast<byte, long>(buffer.AsSpan(0, read & ~7));
-                for (int i = 0; i < qwords.Length; i++)
+                for (long cursor = region.BaseAddress; cursor < region.BaseAddress + region.Size; cursor += chunkBytes)
                 {
-                    long val = qwords[i];
-                    if (!nameAddressToClass.TryGetValue(val, out string? className))
+                    int toRead = (int)Math.Min(chunkBytes, region.BaseAddress + region.Size - cursor);
+                    if (!memory.TryReadPartial(cursor, buffer.AsSpan(0, toRead), out int read) || read < 8)
                     {
                         continue;
                     }
 
-                    long candidateClass = cursor + (long)i * 8 - abi.ClassNameOffset;
-                    if (TryValidateAndReadClass(memory, candidateClass, className, val, abi, out var layout))
+                    ReadOnlySpan<long> qwords = MemoryMarshal.Cast<byte, long>(buffer.AsSpan(0, read & ~7));
+                    for (int i = 0; i < qwords.Length; i++)
                     {
-                        // Prefer a class layout whose FieldInfo table is already populated.
-                        if (!found.TryGetValue(className, out var existing) || (existing.Fields.Count == 0 && layout.Fields.Count > 0))
+                        long val = qwords[i];
+                        if (!nameAddressToClass.TryGetValue(val, out string? className))
                         {
-                            found[className] = layout;
+                            continue;
                         }
+
+                        long candidateClass = cursor + (long)i * 8 - abi.ClassNameOffset;
+                        if (TryValidateAndReadClass(memory, candidateClass, className, val, abi, out var layout))
+                        {
+                            // Prefer a class layout whose FieldInfo table is already populated.
+                            if (!found.TryGetValue(className, out var existing)
+                                || (existing.FieldsPointer == 0 && layout.FieldsPointer != 0)
+                                || layout.Fields.Count > existing.Fields.Count)
+                            {
+                                found[className] = layout;
+                            }
+                        }
+                    }
+
+                    if (found.Count == nameAddressToClass.Count)
+                    {
+                        return found;
                     }
                 }
             }
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
 
         return found;
+    }
+
+    /// <summary>
+    /// Zero-scan refresh of already-discovered Il2CppClass* pointers (reads only ~3 KB total).
+    /// Used while waiting in lobby for IL2CPP to lazily initialize battle class FieldInfo tables.
+    /// </summary>
+    internal static Dictionary<string, ResolvedClassLayout> RefreshCachedClasses(
+        ProcessMemoryReader memory,
+        MetadataDiskIndex disk,
+        long metadataBase,
+        IReadOnlyDictionary<string, long> cachedClassPointers,
+        Il2CppRuntimeAbi abi)
+    {
+        var refreshed = new Dictionary<string, ResolvedClassLayout>(cachedClassPointers.Count, StringComparer.Ordinal);
+        foreach (var (name, classPtr) in cachedClassPointers)
+        {
+            if (disk.ClassNameOffsets.TryGetValue(name, out int nameOffset)
+                && TryValidateAndReadClass(memory, classPtr, name, metadataBase + nameOffset, abi, out var layout))
+            {
+                refreshed[name] = layout;
+            }
+        }
+
+        return refreshed;
+    }
+
+    /// <summary>
+    /// Zero-scan battle scene liveness check using SingletonMonoBehaviour&lt;T&gt;.instance.
+    /// Reads only 24–48 bytes per poll instead of scanning gigabytes of process RAM.
+    /// </summary>
+    internal static bool TryReadLiveBattleSingleton(
+        ProcessMemoryReader memory,
+        BattleFieldLayout layout,
+        Il2CppRuntimeAbi abi,
+        out long liveInstancePtr)
+    {
+        liveInstancePtr = 0;
+        if (TryReadSingletonInstance(memory, layout.BattleCameraSingletonClassPtr, abi, out liveInstancePtr))
+        {
+            return true;
+        }
+
+        if (TryReadSingletonInstance(memory, layout.BattleSkillEffectSingletonClassPtr, abi, out liveInstancePtr))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryReadSingletonInstance(
+        ProcessMemoryReader memory,
+        long singletonBaseClassPtr,
+        Il2CppRuntimeAbi abi,
+        out long instancePtr)
+    {
+        instancePtr = 0;
+        if (!ProcessMemoryReader.IsValidUserPointer(singletonBaseClassPtr))
+        {
+            return false;
+        }
+
+        if (!memory.TryReadPointer(singletonBaseClassPtr + abi.ClassStaticFieldsOffset, out long staticFieldsPtr)
+            || !ProcessMemoryReader.IsValidUserPointer(staticFieldsPtr))
+        {
+            return false;
+        }
+
+        // SingletonMonoBehaviour<T>.instance is the only static field (+0x0).
+        if (!memory.TryReadPointer(staticFieldsPtr, out long candidate)
+            || !ProcessMemoryReader.IsValidUserPointer(candidate))
+        {
+            return false;
+        }
+
+        // UnityEngine.Object.m_CachedPtr (+0x10) becomes 0 when the battle scene is unloaded/destroyed.
+        if (!memory.TryReadPointer(candidate + 0x10, out long nativePtr) || nativePtr == 0)
+        {
+            return false;
+        }
+
+        instancePtr = candidate;
+        return true;
     }
 
     internal static bool TryValidateAndReadClass(
@@ -483,6 +598,7 @@ public static class Il2CppMetadataResolver
         long image = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(0, 8));
         long namePtr = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(abi.ClassNameOffset, 8));
         long nsPtr = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(abi.ClassNamespaceOffset, 8));
+        long parentPtr = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(abi.ClassParentOffset, 8));
         long selfPtr = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(abi.ClassSelfOffset, 8));
 
         if (!ProcessMemoryReader.IsValidUserPointer(image) || namePtr != expectedNamePtr || selfPtr != classPtr)
@@ -497,7 +613,7 @@ public static class Il2CppMetadataResolver
         }
 
         var fields = ReadAllFieldsIncludingParents(memory, classPtr, abi, out long fieldsPtr, out int fieldCount);
-        layout = new ResolvedClassLayout(expectedName, classPtr, fieldsPtr, fieldCount, fields);
+        layout = new ResolvedClassLayout(expectedName, classPtr, fieldsPtr, fieldCount, fields, parentPtr);
         return true;
     }
 
@@ -569,32 +685,46 @@ public static class Il2CppMetadataResolver
     public static bool TryBindBattleLayout(
         IReadOnlyDictionary<string, ResolvedClassLayout> classes,
         out BattleFieldLayout? layout,
+        out bool waitingForClassInit,
         out string? missingReason)
     {
         layout = null;
+        waitingForClassInit = false;
         missingReason = null;
 
-        if (!classes.TryGetValue("TSKBattleMain", out var main) || main.Fields.Count == 0)
+        // Before entering a battle, IL2CPP may allocate Il2CppClass headers for TSKBattle*
+        // while leaving their own `fields` table null/uninitialized (parent UnityEngine.Object still has m_CachedPtr).
+        static bool IsOwnFieldsInitialized(IReadOnlyDictionary<string, ResolvedClassLayout> map, string name, out ResolvedClassLayout cls) =>
+            map.TryGetValue(name, out cls!)
+            && cls.FieldsPointer != 0
+            && cls.FieldCount > 0
+            && cls.Fields.Count > 0;
+
+        if (!IsOwnFieldsInitialized(classes, "TSKBattleMain", out var main))
         {
-            missingReason = "TSKBattleMain 메타데이터 대기 중";
+            waitingForClassInit = true;
+            missingReason = "Waiting for IL2CPP class init: TSKBattleMain";
             return false;
         }
 
-        if (!classes.TryGetValue("TSKBattleNote", out var note) || note.Fields.Count == 0)
+        if (!IsOwnFieldsInitialized(classes, "TSKBattleNote", out var note))
         {
-            missingReason = "TSKBattleNote 메타데이터 대기 중";
+            waitingForClassInit = true;
+            missingReason = "Waiting for IL2CPP class init: TSKBattleNote";
             return false;
         }
 
-        if (!classes.TryGetValue("TSKBattleNoteView", out var view) || view.Fields.Count == 0)
+        if (!IsOwnFieldsInitialized(classes, "TSKBattleNoteView", out var view))
         {
-            missingReason = "TSKBattleNoteView 메타데이터 대기 중";
+            waitingForClassInit = true;
+            missingReason = "Waiting for IL2CPP class init: TSKBattleNoteView";
             return false;
         }
 
-        if (!classes.TryGetValue("TSKBattleTimeLine", out var tl) || tl.Fields.Count == 0)
+        if (!IsOwnFieldsInitialized(classes, "TSKBattleTimeLine", out var tl))
         {
-            missingReason = "TSKBattleTimeLine 메타데이터 대기 중";
+            waitingForClassInit = true;
+            missingReason = "Waiting for IL2CPP class init: TSKBattleTimeLine";
             return false;
         }
 
@@ -623,6 +753,8 @@ public static class Il2CppMetadataResolver
         classes.TryGetValue("TSKBattleUnit", out var unit);
         classes.TryGetValue("TSKBattleSkillData", out var skill);
         classes.TryGetValue("TSKBattleManager", out var manager);
+        classes.TryGetValue("TSKBattleCameraManager", out var cameraMgr);
+        classes.TryGetValue("TSKBattleSkillEffectManager", out var skillFxMgr);
 
         int mainScene = Req(main, "scene");
         int mainEndStatus = Req(main, "endStatus");
@@ -660,7 +792,7 @@ public static class Il2CppMetadataResolver
 
         if (missing.Count > 0)
         {
-            missingReason = "필수 필드를 찾지 못했습니다: " + string.Join(", ", missing);
+            missingReason = "Missing fields: " + string.Join(", ", missing);
             return false;
         }
 
@@ -673,6 +805,8 @@ public static class Il2CppMetadataResolver
             BattleUnit: unit,
             BattleSkillData: skill,
             BattleManager: manager,
+            BattleCameraSingletonClassPtr: cameraMgr?.ParentClassPointer ?? 0,
+            BattleSkillEffectSingletonClassPtr: skillFxMgr?.ParentClassPointer ?? 0,
             MainScene: mainScene,
             MainEndStatus: mainEndStatus,
             MainPlayerNotes: mainPlayerNotes,
